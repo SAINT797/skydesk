@@ -1,0 +1,406 @@
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
+use std::{
+    collections::HashMap,
+    io::{Read, Write},
+    path::{Component, Path, PathBuf},
+    sync::{
+        atomic::{AtomicU32, Ordering},
+        Arc, Mutex,
+    },
+};
+
+use base64::{engine::general_purpose::STANDARD as B64, Engine};
+use serde::Serialize;
+use portable_pty::{native_pty_system, CommandBuilder, MasterPty, PtySize};
+use skydesk_core::{ConnectOpts, Session, ShellInput};
+use tauri::{AppHandle, Emitter, Manager, State};
+use tokio::sync::mpsc::UnboundedSender;
+
+#[derive(Default)]
+struct AppState {
+    next_id: AtomicU32,
+    sessions: Mutex<HashMap<u32, Arc<Session>>>,
+    shells: Mutex<HashMap<u32, UnboundedSender<ShellInput>>>,
+    local: Mutex<Option<LocalTerm>>,
+}
+
+struct LocalTerm {
+    writer: Box<dyn Write + Send>,
+    master: Box<dyn MasterPty + Send>,
+    child: Box<dyn portable_pty::Child + Send + Sync>,
+}
+
+#[derive(Serialize)]
+struct Entry {
+    name: String,
+    dir: bool,
+    size: u64,
+}
+
+#[derive(Serialize)]
+struct DesktopInfo {
+    port: u16,
+    token: String,
+}
+
+#[derive(Serialize, Clone)]
+struct TermOut {
+    id: u32,
+    data: String, // base64
+}
+
+fn data_dir(app: &AppHandle) -> Result<PathBuf, String> {
+    let dir = app.path().app_data_dir().map_err(|e| e.to_string())?;
+    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    Ok(dir)
+}
+
+fn expand_home(p: &str) -> PathBuf {
+    if let Some(rest) = p.strip_prefix("~/").or_else(|| p.strip_prefix("~\\")) {
+        if let Some(home) = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")) {
+            return PathBuf::from(home).join(rest);
+        }
+    }
+    PathBuf::from(p)
+}
+
+fn session(state: &State<'_, AppState>, id: u32) -> Result<Arc<Session>, String> {
+    state
+        .sessions
+        .lock()
+        .unwrap()
+        .get(&id)
+        .cloned()
+        .ok_or_else(|| "not connected".to_string())
+}
+
+#[tauri::command]
+async fn connect(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    host: String,
+    port: u16,
+    user: String,
+    key_path: Option<String>,
+    key_pem: Option<String>,
+    passphrase: Option<String>,
+) -> Result<u32, String> {
+    let pem = match key_pem.filter(|s| !s.trim().is_empty()) {
+        Some(p) => p,
+        None => {
+            let path = key_path
+                .filter(|s| !s.trim().is_empty())
+                .ok_or("give a key file path or paste the key")?;
+            std::fs::read_to_string(expand_home(path.trim()))
+                .map_err(|e| format!("cannot read key file: {e}"))?
+        }
+    };
+    let sess = Session::connect(ConnectOpts {
+        host,
+        port,
+        user,
+        key_pem: pem,
+        passphrase: passphrase.filter(|s| !s.is_empty()),
+        known_hosts: data_dir(&app)?.join("known_hosts"),
+    })
+    .await
+    .map_err(|e| format!("{e:#}"))?;
+
+    let id = state.next_id.fetch_add(1, Ordering::SeqCst) + 1;
+    state.sessions.lock().unwrap().insert(id, sess);
+    Ok(id)
+}
+
+#[tauri::command]
+async fn open_shell(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    id: u32,
+    cols: u32,
+    rows: u32,
+) -> Result<(), String> {
+    let sess = session(&state, id)?;
+    let out_app = app.clone();
+    let close_app = app.clone();
+    let tx = sess
+        .open_shell(
+            cols,
+            rows,
+            move |bytes| {
+                let _ = out_app.emit(
+                    "term-out",
+                    TermOut {
+                        id,
+                        data: B64.encode(bytes),
+                    },
+                );
+            },
+            move || {
+                let _ = close_app.emit("term-closed", id);
+            },
+        )
+        .await
+        .map_err(|e| format!("{e:#}"))?;
+    state.shells.lock().unwrap().insert(id, tx);
+    Ok(())
+}
+
+#[tauri::command]
+fn term_write(state: State<'_, AppState>, id: u32, data: String) -> Result<(), String> {
+    if let Some(tx) = state.shells.lock().unwrap().get(&id) {
+        let _ = tx.send(ShellInput::Data(data.into_bytes()));
+    }
+    Ok(())
+}
+
+#[tauri::command]
+fn term_resize(state: State<'_, AppState>, id: u32, cols: u32, rows: u32) -> Result<(), String> {
+    if let Some(tx) = state.shells.lock().unwrap().get(&id) {
+        let _ = tx.send(ShellInput::Resize { cols, rows });
+    }
+    Ok(())
+}
+
+/// Starts (or confirms) a VNC desktop on the server. Output is "OK" or "NEEDS_INSTALL" plus logs.
+#[tauri::command]
+async fn start_remote_desktop(state: State<'_, AppState>, id: u32) -> Result<String, String> {
+    let sess = session(&state, id)?;
+    let (out, code) = sess
+        .run_script(include_str!("remote_start.sh"))
+        .await
+        .map_err(|e| format!("{e:#}"))?;
+    if code == Some(0) {
+        Ok("OK".into())
+    } else if out.contains("NEEDS_INSTALL") {
+        Ok("NEEDS_INSTALL".into())
+    } else {
+        Err(out)
+    }
+}
+
+#[tauri::command]
+async fn open_desktop_bridge(
+    state: State<'_, AppState>,
+    id: u32,
+    remote_port: u16,
+) -> Result<DesktopInfo, String> {
+    let sess = session(&state, id)?;
+    let origins = vec![
+        "tauri://localhost".to_string(),
+        "http://tauri.localhost".to_string(),
+        "https://tauri.localhost".to_string(),
+        "http://localhost:1420".to_string(),
+    ];
+    let b = sess
+        .start_vnc_bridge(remote_port, origins)
+        .await
+        .map_err(|e| format!("{e:#}"))?;
+    Ok(DesktopInfo {
+        port: b.port,
+        token: b.token,
+    })
+}
+
+#[tauri::command]
+async fn disconnect(state: State<'_, AppState>, id: u32) -> Result<(), String> {
+    if let Some(tx) = state.shells.lock().unwrap().remove(&id) {
+        let _ = tx.send(ShellInput::Close);
+    }
+    let s = state.sessions.lock().unwrap().remove(&id);
+    if let Some(s) = s {
+        s.disconnect().await;
+    }
+    Ok(())
+}
+
+#[tauri::command]
+fn profiles_get(app: AppHandle) -> Result<String, String> {
+    let p = data_dir(&app)?.join("profiles.json");
+    Ok(std::fs::read_to_string(p).unwrap_or_else(|_| "[]".into()))
+}
+
+#[tauri::command]
+fn profiles_set(app: AppHandle, json: String) -> Result<(), String> {
+    serde_json::from_str::<serde_json::Value>(&json).map_err(|e| e.to_string())?;
+    std::fs::write(data_dir(&app)?.join("profiles.json"), json).map_err(|e| e.to_string())
+}
+
+// ---------------- offline workspace ----------------
+
+fn safe_name(s: &str) -> String {
+    let n: String = s
+        .chars()
+        .map(|c| if c.is_alphanumeric() || c == '-' || c == '_' || c == '.' { c } else { '_' })
+        .collect();
+    let n = n.trim_matches('.').to_string();
+    if n.is_empty() { "default".into() } else { n }
+}
+
+fn mirror_root(app: &AppHandle, profile: &str) -> Result<PathBuf, String> {
+    let p = data_dir(app)?.join("mirror").join(safe_name(profile));
+    std::fs::create_dir_all(&p).map_err(|e| e.to_string())?;
+    Ok(p)
+}
+
+/// Join a user-supplied relative path onto the mirror root, refusing anything that escapes it.
+fn inside(root: &Path, rel: &str) -> Result<PathBuf, String> {
+    let mut out = root.to_path_buf();
+    for c in Path::new(rel).components() {
+        match c {
+            Component::Normal(x) => out.push(x),
+            Component::CurDir => {}
+            _ => return Err("invalid path".into()),
+        }
+    }
+    Ok(out)
+}
+
+#[tauri::command]
+async fn mirror_pull(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    id: u32,
+    profile: String,
+    remote: String,
+) -> Result<String, String> {
+    let sess = session(&state, id)?;
+    let root = mirror_root(&app, &profile)?;
+    let bytes = sess.pull_dir(&remote, &root).await.map_err(|e| format!("{e:#}"))?;
+    Ok(format!("Pulled {:.1} MB into the offline copy.", bytes as f64 / 1_048_576.0))
+}
+
+#[tauri::command]
+async fn mirror_push(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    id: u32,
+    profile: String,
+    remote: String,
+) -> Result<String, String> {
+    let sess = session(&state, id)?;
+    let root = mirror_root(&app, &profile)?;
+    let n = sess.push_changed(&remote, &root).await.map_err(|e| format!("{e:#}"))?;
+    Ok(if n == 0 { "No local changes to send.".into() } else { format!("Sent {n} changed file(s) to the server.") })
+}
+
+#[tauri::command]
+fn mirror_list(app: AppHandle, profile: String, rel: String) -> Result<Vec<Entry>, String> {
+    let dir = inside(&mirror_root(&app, &profile)?, &rel)?;
+    let mut v: Vec<Entry> = std::fs::read_dir(dir)
+        .map_err(|e| e.to_string())?
+        .filter_map(|e| e.ok())
+        .filter_map(|e| {
+            let name = e.file_name().to_string_lossy().into_owned();
+            if name.starts_with(".skydesk-") {
+                return None;
+            }
+            let m = e.metadata().ok()?;
+            Some(Entry { name, dir: m.is_dir(), size: m.len() })
+        })
+        .collect();
+    v.sort_by(|a, b| b.dir.cmp(&a.dir).then(a.name.to_lowercase().cmp(&b.name.to_lowercase())));
+    Ok(v)
+}
+
+#[tauri::command]
+fn mirror_read(app: AppHandle, profile: String, rel: String) -> Result<String, String> {
+    let p = inside(&mirror_root(&app, &profile)?, &rel)?;
+    if std::fs::metadata(&p).map_err(|e| e.to_string())?.len() > 2_000_000 {
+        return Err("file too large to edit here (2 MB max); use the terminal".into());
+    }
+    let bytes = std::fs::read(p).map_err(|e| e.to_string())?;
+    String::from_utf8(bytes).map_err(|_| "binary file: cannot edit as text".to_string())
+}
+
+#[tauri::command]
+fn mirror_write(app: AppHandle, profile: String, rel: String, content: String) -> Result<(), String> {
+    let p = inside(&mirror_root(&app, &profile)?, &rel)?;
+    std::fs::write(p, content).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn local_term_open(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    profile: String,
+    cols: u16,
+    rows: u16,
+) -> Result<(), String> {
+    local_term_close(state.clone());
+    let cwd = mirror_root(&app, &profile)?;
+    let pair = native_pty_system()
+        .openpty(PtySize { rows, cols, pixel_width: 0, pixel_height: 0 })
+        .map_err(|e| e.to_string())?;
+    let shell = std::env::var("SHELL")
+        .or_else(|_| std::env::var("COMSPEC"))
+        .unwrap_or_else(|_| if cfg!(windows) { "powershell.exe".into() } else { "/bin/sh".into() });
+    let mut cmd = CommandBuilder::new(shell);
+    cmd.cwd(cwd);
+    cmd.env("TERM", "xterm-256color");
+    let child = pair.slave.spawn_command(cmd).map_err(|e| e.to_string())?;
+    drop(pair.slave);
+    let mut reader = pair.master.try_clone_reader().map_err(|e| e.to_string())?;
+    let writer = pair.master.take_writer().map_err(|e| e.to_string())?;
+    std::thread::spawn(move || {
+        let mut buf = [0u8; 8192];
+        while let Ok(n) = reader.read(&mut buf) {
+            if n == 0 {
+                break;
+            }
+            let _ = app.emit("local-out", B64.encode(&buf[..n]));
+        }
+        let _ = app.emit("local-closed", ());
+    });
+    *state.local.lock().unwrap() = Some(LocalTerm { writer, master: pair.master, child });
+    Ok(())
+}
+
+#[tauri::command]
+fn local_term_write(state: State<'_, AppState>, data: String) {
+    if let Some(t) = state.local.lock().unwrap().as_mut() {
+        let _ = t.writer.write_all(data.as_bytes());
+        let _ = t.writer.flush();
+    }
+}
+
+#[tauri::command]
+fn local_term_resize(state: State<'_, AppState>, cols: u16, rows: u16) {
+    if let Some(t) = state.local.lock().unwrap().as_ref() {
+        let _ = t.master.resize(PtySize { rows, cols, pixel_width: 0, pixel_height: 0 });
+    }
+}
+
+#[tauri::command]
+fn local_term_close(state: State<'_, AppState>) {
+    if let Some(mut t) = state.local.lock().unwrap().take() {
+        let _ = t.child.kill();
+    }
+}
+
+fn main() {
+    tauri::Builder::default()
+        .manage(AppState::default())
+        .invoke_handler(tauri::generate_handler![
+            connect,
+            open_shell,
+            term_write,
+            term_resize,
+            start_remote_desktop,
+            open_desktop_bridge,
+            disconnect,
+            profiles_get,
+            profiles_set,
+            mirror_pull,
+            mirror_push,
+            mirror_list,
+            mirror_read,
+            mirror_write,
+            local_term_open,
+            local_term_write,
+            local_term_resize,
+            local_term_close
+        ])
+        .run(tauri::generate_context!())
+        .expect("error while running SkyDesk");
+}

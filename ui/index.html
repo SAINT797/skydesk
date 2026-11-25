@@ -1,0 +1,71 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>SkyDesk</title>
+  <link rel="stylesheet" href="./style.css" />
+</head>
+<body>
+  <aside id="side">
+    <h1>SkyDesk</h1>
+    <div id="profiles"></div>
+    <form id="form" autocomplete="off">
+      <input id="name" placeholder="Profile name (e.g. oracle-vm)" />
+      <input id="host" placeholder="Host / IP" required />
+      <div class="row">
+        <input id="user" placeholder="User" value="ubuntu" required />
+        <input id="port" placeholder="Port" value="22" size="4" />
+      </div>
+      <input id="keypath" placeholder="Key file path (e.g. ~/.ssh/id_ed25519)" />
+      <textarea id="keypem" rows="3" placeholder="...or paste private key (kept in memory only)"></textarea>
+      <input id="pass" type="password" placeholder="Key passphrase (if any)" />
+      <label class="chk"><input id="save" type="checkbox" checked /> Save profile (host, user, key path only)</label>
+      <button id="connect" type="submit">Connect</button>
+    </form>
+    <button id="openoff" type="button" class="wide">Offline workspace</button>
+    <div id="status"></div>
+  </aside>
+
+  <main>
+    <nav id="tabs" hidden>
+      <button data-tab="term" class="on">Terminal</button>
+      <button data-tab="desk">Desktop</button>
+      <span class="spacer"></span>
+      <button id="disconnect">Disconnect</button>
+    </nav>
+    <section id="term" class="pane"></section>
+    <section id="desk" class="pane" hidden>
+      <div id="deskbar">
+        <button id="startdesk">Start / open remote desktop</button>
+        <button id="installdesk" hidden>Install desktop on server</button>
+        <span id="deskmsg"></span>
+      </div>
+      <div id="screen"></div>
+    </section>
+    <div id="empty">Enter your server details and connect.<br />Your key never leaves this computer.</div>
+  </main>
+  <div id="off" hidden>
+    <div id="offbar">
+      <select id="offprof"></select>
+      <input id="offremote" value="~" title="Remote folder to mirror" />
+      <button id="offpull">Pull from server</button>
+      <button id="offpush">Push my changes</button>
+      <span id="offmsg"></span>
+      <span class="spacer"></span>
+      <button id="offclose">Close</button>
+    </div>
+    <div id="offtop">
+      <div id="offfiles"><div id="offpath"></div><div id="offlist"></div></div>
+      <div id="offedit">
+        <div id="offfile">Select a file to edit</div>
+        <textarea id="offtext" spellcheck="false" disabled></textarea>
+        <button id="offsave" disabled>Save (local)</button>
+      </div>
+    </div>
+    <div id="offterm"></div>
+  </div>
+  <script type="module" src="./main.js"></script>
+  <script type="module" src="./offline.js"></script>
+</body>
+</html>
