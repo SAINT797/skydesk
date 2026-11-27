@@ -7,15 +7,30 @@
   <link rel="stylesheet" href="./style.css" />
 </head>
 <body>
+  <div id="update" hidden><span id="updmsg"></span> <button id="updgo">Install and restart</button></div>
   <aside id="side">
     <h1>SkyDesk</h1>
     <div id="profiles"></div>
     <form id="form" autocomplete="off">
+      <select id="provider">
+        <option value="generic">Any SSH server</option>
+        <option value="oracle">Oracle Cloud</option>
+        <option value="aws">AWS EC2</option>
+        <option value="hoody">Hoody</option>
+        <option value="instabox">InstaBox</option>
+      </select>
+      <div id="hint"></div>
       <input id="name" placeholder="Profile name (e.g. oracle-vm)" />
-      <input id="host" placeholder="Host / IP" required />
-      <div class="row">
-        <input id="user" placeholder="User" value="ubuntu" required />
-        <input id="port" placeholder="Port" value="22" size="4" />
+      <div id="sshfields">
+        <input id="host" placeholder="Host / IP" />
+        <div class="row">
+          <input id="user" placeholder="User" value="ubuntu" />
+          <input id="port" placeholder="Port" value="22" size="4" />
+        </div>
+      </div>
+      <div id="ibfields" hidden>
+        <input id="ibkey" type="password" placeholder="InstaBox API key (ibk_...)" />
+        <input id="ibmachine" placeholder="Machine ID (m_...)" />
       </div>
       <input id="keypath" placeholder="Key file path (e.g. ~/.ssh/id_ed25519)" />
       <textarea id="keypem" rows="3" placeholder="...or paste private key (kept in memory only)"></textarea>

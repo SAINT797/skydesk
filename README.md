@@ -21,6 +21,17 @@ All traffic goes over the single SSH connection. No ports are opened on the VM e
 - The remote VNC has no password but only listens on the VM's loopback. Do not use on a
   multi-user server you don't trust.
 
+## Providers
+The sidebar has presets for Oracle Cloud, AWS, Hoody and InstaBox (plus any SSH server).
+- **Hoody:** user `root`, host `{projectId}-{computerId}-ssh.{serverName}.computers.hoody.com`. Add your public key under the computer's Connect tab. Each computer needs its own key.
+- **InstaBox:** enter your API key (`ibk_...`) and the machine ID (`m_...`). SkyDesk requests a short-lived SSH certificate for your key on every connect and verifies the server against InstaBox's CA. The API key is never saved.
+
+## Auto-update
+The app checks GitHub Releases on start and offers "Install and restart". To ship an update:
+push a new tag (`v0.1.1`, `v0.1.2`, ...). CI sets the version from the tag, signs the build and
+publishes the release plus `latest.json`. One-time setup: add the repo secret
+`TAURI_SIGNING_PRIVATE_KEY` (Settings > Secrets and variables > Actions).
+
 ## Offline workspace
 A remote desktop can't be reached with zero network, so Offline works on a saved local copy:
 1. While online: connect, open **Offline workspace**, pick the remote folder (default `~`), **Pull from server**.

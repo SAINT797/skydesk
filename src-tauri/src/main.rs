@@ -15,6 +15,7 @@ use serde::Serialize;
 use portable_pty::{native_pty_system, CommandBuilder, MasterPty, PtySize};
 use skydesk_core::{ConnectOpts, Session, ShellInput};
 use tauri::{AppHandle, Emitter, Manager, State};
+use tauri_plugin_updater::UpdaterExt;
 use tokio::sync::mpsc::UnboundedSender;
 
 #[derive(Default)]
@@ -75,6 +76,70 @@ fn session(state: &State<'_, AppState>, id: u32) -> Result<Arc<Session>, String>
         .ok_or_else(|| "not connected".to_string())
 }
 
+fn read_key(key_path: Option<String>, key_pem: Option<String>) -> Result<String, String> {
+    match key_pem.filter(|s| !s.trim().is_empty()) {
+        Some(p) => Ok(p),
+        None => {
+            let path = key_path
+                .filter(|s| !s.trim().is_empty())
+                .ok_or("give a key file path or paste the key")?;
+            std::fs::read_to_string(expand_home(path.trim()))
+                .map_err(|e| format!("cannot read key file: {e}"))
+        }
+    }
+}
+
+#[tauri::command]
+async fn connect_instabox(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    api_key: String,
+    machine_id: String,
+    key_path: Option<String>,
+    key_pem: Option<String>,
+    passphrase: Option<String>,
+) -> Result<u32, String> {
+    let pem = read_key(key_path, key_pem)?;
+    let sess = Session::connect_instabox(
+        api_key.trim(),
+        machine_id.trim(),
+        pem,
+        passphrase.filter(|s| !s.is_empty()),
+        data_dir(&app)?.join("known_hosts"),
+    )
+    .await
+    .map_err(|e| format!("{e:#}"))?;
+    let id = state.next_id.fetch_add(1, Ordering::SeqCst) + 1;
+    state.sessions.lock().unwrap().insert(id, sess);
+    Ok(id)
+}
+
+#[tauri::command]
+async fn check_update(app: AppHandle) -> Result<Option<String>, String> {
+    let u = app
+        .updater()
+        .map_err(|e| e.to_string())?
+        .check()
+        .await
+        .map_err(|e| e.to_string())?;
+    Ok(u.map(|u| u.version))
+}
+
+#[tauri::command]
+async fn install_update(app: AppHandle) -> Result<(), String> {
+    let u = app
+        .updater()
+        .map_err(|e| e.to_string())?
+        .check()
+        .await
+        .map_err(|e| e.to_string())?
+        .ok_or("already up to date")?;
+    u.download_and_install(|_, _| {}, || {})
+        .await
+        .map_err(|e| e.to_string())?;
+    app.restart()
+}
+
 #[tauri::command]
 async fn connect(
     app: AppHandle,
@@ -103,6 +168,8 @@ async fn connect(
         key_pem: pem,
         passphrase: passphrase.filter(|s| !s.is_empty()),
         known_hosts: data_dir(&app)?.join("known_hosts"),
+        cert: None,
+        host_ca: None,
     })
     .await
     .map_err(|e| format!("{e:#}"))?;
@@ -380,9 +447,13 @@ fn local_term_close(state: State<'_, AppState>) {
 
 fn main() {
     tauri::Builder::default()
+        .plugin(tauri_plugin_updater::Builder::new().build())
         .manage(AppState::default())
         .invoke_handler(tauri::generate_handler![
             connect,
+            connect_instabox,
+            check_update,
+            install_update,
             open_shell,
             term_write,
             term_resize,

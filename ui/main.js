@@ -28,8 +28,9 @@ function renderProfiles() {
     const b = document.createElement("button");
     b.textContent = p.name || `${p.user}@${p.host}`;
     b.onclick = () => {
-      $("name").value = p.name || ""; $("host").value = p.host; $("user").value = p.user;
-      $("port").value = p.port; $("keypath").value = p.keyPath || "";
+      $("provider").value = p.provider || "generic"; applyProvider();
+      $("name").value = p.name || ""; $("host").value = p.host || ""; $("user").value = p.user || "";
+      $("port").value = p.port || 22; $("keypath").value = p.keyPath || ""; $("ibmachine").value = p.machine || "";
     };
     const x = document.createElement("button");
     x.textContent = "×";
@@ -74,32 +75,56 @@ function teardown() {
   $("installdesk").hidden = true; $("deskmsg").textContent = "";
 }
 
+
+// ---------- cloud providers ----------
+const PROVIDERS = {
+  generic: { user: "ubuntu", port: "22", host: "", hint: "Any server that accepts SSH keys." },
+  oracle: { user: "ubuntu", port: "22", host: "", hint: "Host: the instance's public IP.\nUser: ubuntu (Ubuntu image) or opc (Oracle Linux).\nAdd your .pub key when creating the instance." },
+  aws: { user: "ec2-user", port: "22", host: "", hint: "Host: the instance's public IP or DNS.\nUser: ec2-user (Amazon Linux) or ubuntu (Ubuntu).\nUse the .pem key file AWS gave you." },
+  hoody: { user: "root", port: "22", host: "", hint: "Host looks like:\n{projectId}-{computerId}-ssh.{serverName}.computers.hoody.com\nUser is always root. In the Hoody Hub open the computer's Connect tab > Add a key, and paste your PUBLIC key. Each computer needs its own key." },
+  instabox: { hint: "Needs your InstaBox API key and the machine ID. SkyDesk gets a short-lived certificate for your key automatically each time you connect, and checks the server against InstaBox's CA. The API key is never saved.\nTerminal works; the Desktop tab uses TigerVNC and may not work on InstaBox's own desktop." },
+};
+function applyProvider() {
+  const p = $("provider").value, cfg = PROVIDERS[p];
+  $("hint").textContent = cfg.hint;
+  const ib = p === "instabox";
+  $("sshfields").hidden = ib;
+  $("ibfields").hidden = !ib;
+  if (!ib) { $("user").value = cfg.user; $("port").value = cfg.port; }
+}
+$("provider").onchange = applyProvider;
+applyProvider();
+
 $("form").addEventListener("submit", async (ev) => {
   ev.preventDefault();
-  const host = $("host").value.trim(), user = $("user").value.trim(), port = parseInt($("port").value || "22", 10);
+  const provider = $("provider").value;
+  const ib = provider === "instabox";
+  const machine = $("ibmachine").value.trim();
+  const host = ib ? "api.instabox.sh" : $("host").value.trim();
+  const user = ib ? machine : $("user").value.trim();
+  const port = ib ? 2222 : parseInt($("port").value || "22", 10);
   const keyPath = $("keypath").value.trim();
+  if (ib ? !machine || !$("ibkey").value.trim() : !host || !user) return setStatus(ib ? "Enter the API key and machine ID." : "Enter host and user.", true);
   setStatus("Connecting…");
   $("connect").disabled = true;
+  const keyArgs = { keyPath: keyPath || null, keyPem: $("keypem").value || null, passphrase: $("pass").value || null };
   try {
-    sessionId = await invoke("connect", {
-      host, port, user,
-      keyPath: keyPath || null,
-      keyPem: $("keypem").value || null,
-      passphrase: $("pass").value || null,
-    });
+    sessionId = ib
+      ? await invoke("connect_instabox", { apiKey: $("ibkey").value, machineId: machine, ...keyArgs })
+      : await invoke("connect", { host, port, user, ...keyArgs });
     if ($("save").checked) {
-      const entry = { name: $("name").value.trim() || `${user}@${host}`, host, user, port, keyPath };
+      const entry = { name: $("name").value.trim() || (ib ? machine : `${user}@${host}`), provider, host, user, port, keyPath, machine };
       const i = profiles.findIndex((p) => p.name === entry.name);
       if (i >= 0) profiles[i] = entry; else profiles.push(entry);
       await saveProfiles(); renderProfiles();
     }
-    $("keypem").value = ""; $("pass").value = ""; // don't keep secrets in the form
+    $("keypem").value = ""; $("pass").value = ""; $("ibkey").value = ""; // don't keep secrets in the form
     showConnected(true);
     ensureTerm();
     fit.fit();
     await invoke("open_shell", { id: sessionId, cols: term.cols, rows: term.rows });
     term.focus();
-    setStatus(`Connected to ${user}@${host}`);
+    setStatus(`Connected to ${ib ? machine : user + "@" + host}`);
   } catch (e) {
     setStatus(String(e), true);
     sessionId = null;
@@ -163,3 +188,17 @@ $("installdesk").onclick = () => {
 };
 
 loadProfiles();
+
+// ---------- auto-update ----------
+(async () => {
+  try {
+    const v = await invoke("check_update");
+    if (!v) return;
+    $("updmsg").textContent = `SkyDesk ${v} is available.`;
+    $("update").hidden = false;
+    $("updgo").onclick = async () => {
+      $("updgo").disabled = true; $("updmsg").textContent = "Downloading update…";
+      try { await invoke("install_update"); } catch (e) { $("updmsg").textContent = "Update failed: " + e; $("updgo").disabled = false; }
+    };
+  } catch { /* offline or no release yet: ignore */ }
+})();

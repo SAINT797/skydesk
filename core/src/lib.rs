@@ -32,12 +32,19 @@ pub struct ConnectOpts {
     pub passphrase: Option<String>,
     /// File used for trust-on-first-use host key pinning.
     pub known_hosts: PathBuf,
+    /// Optional OpenSSH user certificate (for providers that issue short-lived certs).
+    pub cert: Option<String>,
+    /// Optional host CA public key (OpenSSH format). When set, the server must present a
+    /// host certificate signed by this CA instead of using trust-on-first-use.
+    pub host_ca: Option<String>,
 }
 
 /// Host key check: trust on first use, then pin. A changed key is rejected.
 struct Handler {
     id: String,
+    host: String,
     known_hosts: PathBuf,
+    host_ca: Option<russh::keys::PublicKey>,
 }
 
 impl client::Handler for Handler {
@@ -47,6 +54,12 @@ impl client::Handler for Handler {
         &mut self,
         key: &russh::keys::PublicKeyOrCertificate,
     ) -> Result<bool, Self::Error> {
+        if let Some(ca) = &self.host_ca {
+            let Some(cert) = key.certificate() else { return Ok(false) };
+            let ca_fp = ca.fingerprint(HashAlg::Sha256);
+            return Ok(cert.validate([&ca_fp]).is_ok()
+                && cert.valid_principals().iter().any(|p| p == &self.host));
+        }
         let fp = key.public_key().fingerprint(HashAlg::Sha256).to_string();
         let existing = fs::read_to_string(&self.known_hosts).unwrap_or_default();
         for line in existing.lines() {
@@ -90,16 +103,35 @@ impl Session {
         let key = keys::decode_secret_key(&opts.key_pem, opts.passphrase.as_deref())
             .context("could not read the SSH key (wrong passphrase or unsupported format?)")?;
 
-        let config = Arc::new(client::Config {
+        let mut cfg = client::Config {
             nodelay: true,
             keepalive_interval: Some(Duration::from_secs(20)),
             keepalive_max: 6,
             inactivity_timeout: None,
             ..Default::default()
-        });
+        };
+        let host_ca = match opts.host_ca.as_deref() {
+            Some(t) => Some(
+                russh::keys::PublicKey::from_openssh(t.trim()).context("bad host CA key")?,
+            ),
+            None => None,
+        };
+        if host_ca.is_some() {
+            // Ask the server for a host *certificate* so it can be checked against the CA.
+            use russh::keys::{Algorithm, EcdsaCurve};
+            cfg.preferred.host_key_certificates = std::borrow::Cow::Owned(vec![
+                Algorithm::Ed25519,
+                Algorithm::Rsa { hash: Some(HashAlg::Sha512) },
+                Algorithm::Rsa { hash: Some(HashAlg::Sha256) },
+                Algorithm::Ecdsa { curve: EcdsaCurve::NistP256 },
+            ]);
+        }
+        let config = Arc::new(cfg);
         let handler = Handler {
             id: format!("{}:{}", opts.host, opts.port),
+            host: opts.host.clone(),
             known_hosts: opts.known_hosts,
+            host_ca,
         };
 
         let mut handle = tokio::time::timeout(
@@ -110,17 +142,83 @@ impl Session {
         .map_err(|_| anyhow!("connection timed out"))?
         .map_err(|e| anyhow!("connection failed (or host key changed): {e}"))?;
 
-        let hash = handle.best_supported_rsa_hash().await?.flatten();
-        let auth = handle
-            .authenticate_publickey(
-                opts.user,
-                PrivateKeyWithHashAlg::new(Arc::new(key), hash),
-            )
-            .await?;
+        let auth = if let Some(cert_text) = opts.cert.as_deref() {
+            let cert = russh::keys::Certificate::from_openssh(cert_text.trim())
+                .context("could not read the SSH certificate")?;
+            handle
+                .authenticate_openssh_cert(opts.user, Arc::new(key), cert)
+                .await?
+        } else {
+            let hash = handle.best_supported_rsa_hash().await?.flatten();
+            handle
+                .authenticate_publickey(
+                    opts.user,
+                    PrivateKeyWithHashAlg::new(Arc::new(key), hash),
+                )
+                .await?
+        };
         if !auth.success() {
             bail!("authentication failed: the server rejected this key/user");
         }
         Ok(Arc::new(Self { handle }))
+    }
+
+    /// InstaBox: exchange an API key + your public key for a short-lived SSH certificate,
+    /// then connect with it. `machine_id` looks like `m_xxxxxxxx`.
+    pub async fn connect_instabox(
+        api_key: &str,
+        machine_id: &str,
+        key_pem: String,
+        passphrase: Option<String>,
+        known_hosts: PathBuf,
+    ) -> Result<Arc<Self>> {
+        let key = keys::decode_secret_key(&key_pem, passphrase.as_deref())
+            .context("could not read the SSH key (wrong passphrase or unsupported format?)")?;
+        let public = key.public_key().to_openssh().context("cannot encode public key")?;
+
+        if !machine_id.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-') {
+            bail!("machine ID looks wrong (expected something like m_abc123)");
+        }
+        let mut idem = [0u8; 16];
+        getrandom::fill(&mut idem).map_err(|e| anyhow!("no randomness: {e}"))?;
+        let idem: String = idem.iter().map(|b| format!("{b:02x}")).collect();
+
+        let resp = reqwest::Client::new()
+            .post(format!("https://api.instabox.sh/v1/machines/{machine_id}/connections"))
+            .header("X-API-Key", api_key.trim())
+            .header("Idempotency-Key", idem)
+            .json(&serde_json::json!({ "publicKey": public }))
+            .timeout(Duration::from_secs(20))
+            .send()
+            .await
+            .context("could not reach api.instabox.sh (no internet?)")?;
+        let status = resp.status();
+        let body: serde_json::Value = resp.json().await.unwrap_or_default();
+        if !status.is_success() {
+            bail!("InstaBox refused the request ({status}): {body}");
+        }
+        let get = |k: &str| body.get(k).and_then(|v| v.as_str()).map(str::to_owned);
+        let cert = get("certificate").context("InstaBox reply had no certificate")?;
+        let host = get("host").unwrap_or_else(|| "api.instabox.sh".into());
+        let user = get("username").unwrap_or_else(|| machine_id.to_owned());
+        let port = body.get("port").and_then(|v| v.as_u64()).unwrap_or(2222) as u16;
+        let host_ca = body
+            .get("hostTrust")
+            .and_then(|h| h.get("publicKey"))
+            .and_then(|v| v.as_str())
+            .map(str::to_owned);
+
+        Self::connect(ConnectOpts {
+            host,
+            port,
+            user,
+            key_pem,
+            passphrase,
+            known_hosts,
+            cert: Some(cert),
+            host_ca,
+        })
+        .await
     }
 
     /// Open an interactive PTY shell. Output is delivered through `on_output`.
