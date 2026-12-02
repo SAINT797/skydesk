@@ -26,6 +26,18 @@ The sidebar has presets for Oracle Cloud, AWS, Hoody and InstaBox (plus any SSH 
 - **Hoody:** user `root`, host `{projectId}-{computerId}-ssh.{serverName}.computers.hoody.com`. Add your public key under the computer's Connect tab. Each computer needs its own key.
 - **InstaBox:** enter your API key (`ibk_...`) and the machine ID (`m_...`). SkyDesk requests a short-lived SSH certificate for your key on every connect and verifies the server against InstaBox's CA. The API key is never saved.
 
+## GitHub Codespaces
+Pick **GitHub Codespaces** in the sidebar. Needs the GitHub CLI on your PC:
+```
+gh auth login
+gh auth refresh -h github.com -s codespace
+gh codespace ssh -c YOUR-CODESPACE-NAME     # once, so gh creates its key
+```
+Then press Refresh, pick the Codespace and Connect. SkyDesk runs `gh codespace ssh --stdio` as the transport,
+and a stopped Codespace is started automatically. Tick *Stop the Codespace when I press Disconnect* to save hours.
+Closing the app without pressing Disconnect leaves it running until GitHub's idle timeout stops it.
+A ready-made Kali desktop configuration is in `.devcontainer/kali/`.
+
 ## Auto-update
 The app checks GitHub Releases on start and offers "Install and restart". To ship an update:
 push a new tag (`v0.1.1`, `v0.1.2`, ...). CI sets the version from the tag, signs the build and

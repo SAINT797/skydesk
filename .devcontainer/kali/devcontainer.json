@@ -1,0 +1,19 @@
+{
+  "name": "Kali Linux (XFCE desktop + tools)",
+  "build": { "dockerfile": "Dockerfile" },
+  "remoteUser": "vscode",
+  "privileged": true,
+  "features": {
+    "ghcr.io/devcontainers/features/sshd:1": {}
+  },
+  "hostRequirements": { "cpus": 2 },
+  "forwardPorts": [6080],
+  "portsAttributes": {
+    "6080": {
+      "label": "Kali desktop (open /vnc.html)",
+      "onAutoForward": "notify",
+      "protocol": "http"
+    }
+  },
+  "postCreateCommand": "bash -c 'nohup bash .devcontainer/kali/setup.sh > /home/vscode/kali-setup.log 2>&1 &'"
+}

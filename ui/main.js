@@ -9,6 +9,7 @@ const statusEl = $("status");
 const setStatus = (msg, err = false) => { statusEl.textContent = msg; statusEl.className = err ? "err" : ""; };
 
 let sessionId = null;
+let connectedCodespace = null;
 window.skySession = () => sessionId;
 let term = null, fit = null, rfb = null;
 
@@ -31,6 +32,7 @@ function renderProfiles() {
       $("provider").value = p.provider || "generic"; applyProvider();
       $("name").value = p.name || ""; $("host").value = p.host || ""; $("user").value = p.user || "";
       $("port").value = p.port || 22; $("keypath").value = p.keyPath || ""; $("ibmachine").value = p.machine || "";
+      if (p.provider === "codespaces") refreshCodespaces(p.machine);
     };
     const x = document.createElement("button");
     x.textContent = "×";
@@ -82,38 +84,64 @@ const PROVIDERS = {
   oracle: { user: "ubuntu", port: "22", host: "", hint: "Host: the instance's public IP.\nUser: ubuntu (Ubuntu image) or opc (Oracle Linux).\nAdd your .pub key when creating the instance." },
   aws: { user: "ec2-user", port: "22", host: "", hint: "Host: the instance's public IP or DNS.\nUser: ec2-user (Amazon Linux) or ubuntu (Ubuntu).\nUse the .pem key file AWS gave you." },
   hoody: { user: "root", port: "22", host: "", hint: "Host looks like:\n{projectId}-{computerId}-ssh.{serverName}.computers.hoody.com\nUser is always root. In the Hoody Hub open the computer's Connect tab > Add a key, and paste your PUBLIC key. Each computer needs its own key." },
+  codespaces: { hint: "Needs the GitHub CLI (gh) installed and logged in on this PC:\n  gh auth login\n  gh auth refresh -h github.com -s codespace\nPick your Codespace, then Connect. A stopped Codespace is started automatically (can take about a minute). The first time, run `gh codespace ssh -c NAME` once in a terminal so gh creates its key." },
   instabox: { hint: "Needs your InstaBox API key and the machine ID. SkyDesk gets a short-lived certificate for your key automatically each time you connect, and checks the server against InstaBox's CA. The API key is never saved.\nTerminal works; the Desktop tab uses TigerVNC and may not work on InstaBox's own desktop." },
 };
 function applyProvider() {
   const p = $("provider").value, cfg = PROVIDERS[p];
   $("hint").textContent = cfg.hint;
-  const ib = p === "instabox";
-  $("sshfields").hidden = ib;
+  const ib = p === "instabox", cs = p === "codespaces";
+  $("sshfields").hidden = ib || cs;
   $("ibfields").hidden = !ib;
-  if (!ib) { $("user").value = cfg.user; $("port").value = cfg.port; }
+  $("csfields").hidden = !cs;
+  if (cs && !$("csname").options.length) refreshCodespaces();
+  if (cs && !$("keypath").value) $("keypath").value = "~/.ssh/codespaces.auth";
+  if (!ib && !cs) { $("user").value = cfg.user; $("port").value = cfg.port; }
 }
+async function refreshCodespaces(keep) {
+  const sel = $("csname");
+  sel.innerHTML = "";
+  try {
+    const list = JSON.parse(await invoke("list_codespaces"));
+    list.forEach((c) => {
+      const o = document.createElement("option");
+      o.value = c.name;
+      o.textContent = `${c.displayName || c.name} (${c.repository}) - ${c.state}`;
+      sel.append(o);
+    });
+    if (!list.length) setStatus("No Codespaces found on this GitHub account.", true);
+    if (keep) sel.value = keep;
+  } catch (e) { setStatus(String(e), true); }
+}
+$("csrefresh").onclick = () => refreshCodespaces();
 $("provider").onchange = applyProvider;
 applyProvider();
 
 $("form").addEventListener("submit", async (ev) => {
   ev.preventDefault();
   const provider = $("provider").value;
-  const ib = provider === "instabox";
+  const ib = provider === "instabox", cs = provider === "codespaces";
+  const csName = $("csname").value;
   const machine = $("ibmachine").value.trim();
-  const host = ib ? "api.instabox.sh" : $("host").value.trim();
-  const user = ib ? machine : $("user").value.trim();
+  const host = ib ? "api.instabox.sh" : cs ? csName : $("host").value.trim();
+  const user = ib ? machine : cs ? "" : $("user").value.trim();
   const port = ib ? 2222 : parseInt($("port").value || "22", 10);
   const keyPath = $("keypath").value.trim();
-  if (ib ? !machine || !$("ibkey").value.trim() : !host || !user) return setStatus(ib ? "Enter the API key and machine ID." : "Enter host and user.", true);
+  if (cs && !csName) return setStatus("Pick a Codespace (press Refresh).", true);
+  if (cs) { setStatus("Connecting… a stopped Codespace takes about a minute to start."); }
+  if (cs ? false : ib ? !machine || !$("ibkey").value.trim() : !host || !user) return setStatus(ib ? "Enter the API key and machine ID." : "Enter host and user.", true);
   setStatus("Connecting…");
   $("connect").disabled = true;
   const keyArgs = { keyPath: keyPath || null, keyPem: $("keypem").value || null, passphrase: $("pass").value || null };
   try {
-    sessionId = ib
+    sessionId = cs
+      ? await invoke("connect_codespace", { name: csName, user: null, keyPath: keyArgs.keyPath })
+      : ib
       ? await invoke("connect_instabox", { apiKey: $("ibkey").value, machineId: machine, ...keyArgs })
       : await invoke("connect", { host, port, user, ...keyArgs });
+    connectedCodespace = cs ? csName : null;
     if ($("save").checked) {
-      const entry = { name: $("name").value.trim() || (ib ? machine : `${user}@${host}`), provider, host, user, port, keyPath, machine };
+      const entry = { name: $("name").value.trim() || (cs ? csName : ib ? machine : `${user}@${host}`), provider, host, user, port, keyPath, machine: cs ? csName : machine };
       const i = profiles.findIndex((p) => p.name === entry.name);
       if (i >= 0) profiles[i] = entry; else profiles.push(entry);
       await saveProfiles(); renderProfiles();
@@ -124,7 +152,7 @@ $("form").addEventListener("submit", async (ev) => {
     fit.fit();
     await invoke("open_shell", { id: sessionId, cols: term.cols, rows: term.rows });
     term.focus();
-    setStatus(`Connected to ${ib ? machine : user + "@" + host}`);
+    setStatus(`Connected to ${cs ? csName : ib ? machine : user + "@" + host}`);
   } catch (e) {
     setStatus(String(e), true);
     sessionId = null;
@@ -137,6 +165,12 @@ $("disconnect").onclick = async () => {
   if (sessionId) await invoke("disconnect", { id: sessionId });
   showConnected(false);
   setStatus("Disconnected.");
+  if (connectedCodespace && $("csstop").checked) {
+    const n = connectedCodespace; connectedCodespace = null;
+    setStatus("Disconnected. Stopping the Codespace to save your hours…");
+    try { await invoke("stop_codespace", { name: n }); setStatus("Disconnected. Codespace stopped."); }
+    catch (e) { setStatus("Disconnected, but could not stop the Codespace: " + e, true); }
+  }
 };
 
 // ---------- tabs ----------

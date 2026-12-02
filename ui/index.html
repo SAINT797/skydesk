@@ -18,6 +18,7 @@
         <option value="aws">AWS EC2</option>
         <option value="hoody">Hoody</option>
         <option value="instabox">InstaBox</option>
+        <option value="codespaces">GitHub Codespaces</option>
       </select>
       <div id="hint"></div>
       <input id="name" placeholder="Profile name (e.g. oracle-vm)" />
@@ -27,6 +28,10 @@
           <input id="user" placeholder="User" value="ubuntu" />
           <input id="port" placeholder="Port" value="22" size="4" />
         </div>
+      </div>
+      <div id="csfields" hidden>
+        <div class="row"><select id="csname"></select><button id="csrefresh" type="button">Refresh</button></div>
+        <label class="chk"><input id="csstop" type="checkbox" checked /> Stop the Codespace when I press Disconnect</label>
       </div>
       <div id="ibfields" hidden>
         <input id="ibkey" type="password" placeholder="InstaBox API key (ibk_...)" />

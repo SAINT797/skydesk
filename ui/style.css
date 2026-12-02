@@ -44,6 +44,7 @@ select { background: var(--bg); color: var(--fg); border: 1px solid var(--line);
 #offterm .xterm { height: 100%; }
 
 #hint { color: var(--dim); font-size: 12px; line-height: 1.5; white-space: pre-wrap; }
-#sshfields, #ibfields { display: flex; flex-direction: column; gap: 8px; }
+#sshfields, #ibfields, #csfields { display: flex; flex-direction: column; gap: 8px; }
 #update { position: fixed; top: 0; left: 0; right: 0; z-index: 20; background: var(--acc); color: #fff; padding: 8px 12px; display: flex; gap: 12px; align-items: center; justify-content: center; }
 #update button { background: #fff; color: #111; border-color: #fff; }
+#csfields .row select { flex: 1; min-width: 0; } #csfields .row button { width: auto; }

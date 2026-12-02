@@ -89,6 +89,108 @@ fn read_key(key_path: Option<String>, key_pem: Option<String>) -> Result<String,
     }
 }
 
+// ---------------- GitHub Codespaces (through the GitHub CLI tunnel) ----------------
+
+const GH_HINT: &str = "Install the GitHub CLI from https://cli.github.com, then run:\n  gh auth login\n  gh auth refresh -h github.com -s codespace";
+
+async fn gh(args: &[&str]) -> Result<String, String> {
+    let mut cmd = tokio::process::Command::new("gh");
+    cmd.args(args).stdin(std::process::Stdio::null()).kill_on_drop(true);
+    #[cfg(windows)]
+    cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+    let out = tokio::time::timeout(std::time::Duration::from_secs(120), cmd.output())
+        .await
+        .map_err(|_| "the GitHub CLI timed out".to_string())?
+        .map_err(|e| format!("could not run `gh` ({e}).\n{GH_HINT}"))?;
+    if !out.status.success() {
+        return Err(format!(
+            "{}\n{GH_HINT}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        ));
+    }
+    Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+}
+
+fn valid_cs_name(n: &str) -> bool {
+    !n.is_empty() && n.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_' || c == '.')
+}
+
+#[tauri::command]
+async fn list_codespaces() -> Result<String, String> {
+    gh(&["codespace", "list", "--json", "name,displayName,repository,state"]).await
+}
+
+#[tauri::command]
+async fn stop_codespace(name: String) -> Result<(), String> {
+    if !valid_cs_name(&name) {
+        return Err("bad codespace name".into());
+    }
+    gh(&["codespace", "stop", "-c", &name]).await.map(|_| ())
+}
+
+#[tauri::command]
+async fn connect_codespace(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    name: String,
+    user: Option<String>,
+    key_path: Option<String>,
+) -> Result<u32, String> {
+    if !valid_cs_name(&name) {
+        return Err("pick a codespace first".into());
+    }
+    // `--config` prints the user and key gh uses for this codespace (and creates the key on first use).
+    let (mut cfg_user, mut cfg_key) = (None, None);
+    if let Ok(cfg) = gh(&["codespace", "ssh", "-c", &name, "--config"]).await {
+        for line in cfg.lines() {
+            let t = line.trim();
+            if let Some(v) = t.strip_prefix("User ") {
+                cfg_user.get_or_insert(v.trim().to_string());
+            } else if let Some(v) = t.strip_prefix("IdentityFile ") {
+                cfg_key.get_or_insert(v.trim().trim_matches('"').to_string());
+            }
+        }
+    }
+    let user = user
+        .filter(|s| !s.trim().is_empty())
+        .or(cfg_user)
+        .unwrap_or_else(|| "vscode".into());
+    let key = key_path
+        .filter(|s| !s.trim().is_empty())
+        .or(cfg_key)
+        .unwrap_or_else(|| "~/.ssh/codespaces.auth".into());
+    let key_file = expand_home(key.trim());
+    let pem = std::fs::read_to_string(&key_file).map_err(|_| {
+        format!(
+            "key not found at {}.\nRun this once in a terminal to create it, then try again:\n  gh codespace ssh -c {name}",
+            key_file.display()
+        )
+    })?;
+    let args = vec![
+        "codespace".to_string(), "ssh".into(), "-c".into(), name.clone(),
+        "--stdio".into(), "--".into(), "-i".into(), key_file.to_string_lossy().into_owned(),
+    ];
+    let sess = Session::connect_via_command(
+        "gh",
+        args,
+        ConnectOpts {
+            host: name,
+            port: 0,
+            user,
+            key_pem: pem,
+            passphrase: None,
+            known_hosts: data_dir(&app)?.join("known_hosts"),
+            cert: None,
+            host_ca: None,
+        },
+    )
+    .await
+    .map_err(|e| format!("{e:#}"))?;
+    let id = state.next_id.fetch_add(1, Ordering::SeqCst) + 1;
+    state.sessions.lock().unwrap().insert(id, sess);
+    Ok(id)
+}
+
 #[tauri::command]
 async fn connect_instabox(
     app: AppHandle,
@@ -452,6 +554,9 @@ fn main() {
         .invoke_handler(tauri::generate_handler![
             connect,
             connect_instabox,
+            list_codespaces,
+            stop_codespace,
+            connect_codespace,
             check_update,
             install_update,
             open_shell,

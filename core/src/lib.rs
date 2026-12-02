@@ -45,6 +45,8 @@ struct Handler {
     host: String,
     known_hosts: PathBuf,
     host_ca: Option<russh::keys::PublicKey>,
+    /// Transport is already authenticated (e.g. GitHub's Codespaces tunnel): skip host key pinning.
+    accept_any: bool,
 }
 
 impl client::Handler for Handler {
@@ -54,6 +56,9 @@ impl client::Handler for Handler {
         &mut self,
         key: &russh::keys::PublicKeyOrCertificate,
     ) -> Result<bool, Self::Error> {
+        if self.accept_any {
+            return Ok(true);
+        }
         if let Some(ca) = &self.host_ca {
             let Some(cert) = key.certificate() else { return Ok(false) };
             let ca_fp = ca.fingerprint(HashAlg::Sha256);
@@ -84,6 +89,8 @@ impl client::Handler for Handler {
 
 pub struct Session {
     handle: Handle<Handler>,
+    /// Helper process (e.g. `gh codespace ssh --stdio`) whose pipes carry the SSH traffic.
+    _child: Option<tokio::process::Child>,
 }
 
 pub enum ShellInput {
@@ -100,6 +107,24 @@ pub struct VncBridge {
 
 impl Session {
     pub async fn connect(opts: ConnectOpts) -> Result<Arc<Self>> {
+        Self::connect_inner(opts, None).await
+    }
+
+    /// Connect over the stdin/stdout of a helper command instead of TCP, e.g.
+    /// `gh codespace ssh -c NAME --stdio`. Host key checking is skipped because the helper
+    /// reaches the server through an already-authenticated channel.
+    pub async fn connect_via_command(
+        program: &str,
+        args: Vec<String>,
+        opts: ConnectOpts,
+    ) -> Result<Arc<Self>> {
+        Self::connect_inner(opts, Some((program.to_owned(), args))).await
+    }
+
+    async fn connect_inner(
+        opts: ConnectOpts,
+        via: Option<(String, Vec<String>)>,
+    ) -> Result<Arc<Self>> {
         let key = keys::decode_secret_key(&opts.key_pem, opts.passphrase.as_deref())
             .context("could not read the SSH key (wrong passphrase or unsupported format?)")?;
 
@@ -132,15 +157,70 @@ impl Session {
             host: opts.host.clone(),
             known_hosts: opts.known_hosts,
             host_ca,
+            accept_any: via.is_some(),
         };
 
-        let mut handle = tokio::time::timeout(
-            Duration::from_secs(20),
-            client::connect(config, (opts.host.as_str(), opts.port), handler),
-        )
-        .await
-        .map_err(|_| anyhow!("connection timed out"))?
-        .map_err(|e| anyhow!("connection failed (or host key changed): {e}"))?;
+        let mut child_keep = None;
+        let mut handle = if let Some((program, args)) = via {
+            use std::process::Stdio;
+            let mut cmd = tokio::process::Command::new(&program);
+            cmd.args(&args)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .kill_on_drop(true);
+            #[cfg(windows)]
+            cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+            let mut child = cmd
+                .spawn()
+                .with_context(|| format!("could not start `{program}` (is it installed and in PATH?)"))?;
+            let stream = tokio::io::join(child.stdout.take().unwrap(), child.stdin.take().unwrap());
+            // Keep the helper's error output so failures are explainable.
+            let errbuf = Arc::new(std::sync::Mutex::new(String::new()));
+            if let Some(mut e) = child.stderr.take() {
+                let errbuf = Arc::clone(&errbuf);
+                tokio::spawn(async move {
+                    use tokio::io::AsyncReadExt;
+                    let mut b = [0u8; 1024];
+                    while let Ok(n) = e.read(&mut b).await {
+                        if n == 0 {
+                            break;
+                        }
+                        let mut g = errbuf.lock().unwrap();
+                        if g.len() < 4000 {
+                            g.push_str(&String::from_utf8_lossy(&b[..n]));
+                        }
+                    }
+                });
+            }
+            let r = tokio::time::timeout(
+                Duration::from_secs(180), // a stopped Codespace needs time to start
+                client::connect_stream(config, stream, handler),
+            )
+            .await;
+            let h = match r {
+                Ok(Ok(h)) => h,
+                other => {
+                    tokio::time::sleep(Duration::from_millis(300)).await;
+                    let why = errbuf.lock().unwrap().trim().to_owned();
+                    let base = match other {
+                        Ok(Err(e)) => format!("connection failed: {e}"),
+                        _ => "timed out waiting for the tunnel".to_owned(),
+                    };
+                    bail!("{base}{}", if why.is_empty() { String::new() } else { format!("\n{why}") });
+                }
+            };
+            child_keep = Some(child);
+            h
+        } else {
+            tokio::time::timeout(
+                Duration::from_secs(20),
+                client::connect(config, (opts.host.as_str(), opts.port), handler),
+            )
+            .await
+            .map_err(|_| anyhow!("connection timed out"))?
+            .map_err(|e| anyhow!("connection failed (or host key changed): {e}"))?
+        };
 
         let auth = if let Some(cert_text) = opts.cert.as_deref() {
             let cert = russh::keys::Certificate::from_openssh(cert_text.trim())
@@ -160,7 +240,7 @@ impl Session {
         if !auth.success() {
             bail!("authentication failed: the server rejected this key/user");
         }
-        Ok(Arc::new(Self { handle }))
+        Ok(Arc::new(Self { handle, _child: child_keep }))
     }
 
     /// InstaBox: exchange an API key + your public key for a short-lived SSH certificate,
