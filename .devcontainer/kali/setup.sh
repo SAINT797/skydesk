@@ -60,6 +60,7 @@ inst data-devops jupyter-notebook python3-pip pipx python3-pandas python3-numpy 
      python3-scipy python3-sklearn jq tmux htop ansible docker.io docker-compose git-lfs nodejs npm
 
 # 4. FLOSS (pip package name: flare-floss) in its own isolated env
+inst build-tools build-essential g++ python3-dev gh
 if [ ! -f "$STATE/floss.done" ]; then
   log ">>> floss"; pipx install flare-floss && touch "$STATE/floss.done" || log "FAILED floss"
   pipx ensurepath >/dev/null 2>&1
@@ -68,9 +69,9 @@ fi
 # 5. Velociraptor (single binary from GitHub releases)
 if [ ! -f "$STATE/velociraptor.done" ]; then
   log ">>> velociraptor"
-  url=$(curl -fsSL https://api.github.com/repos/Velocidex/velociraptor/releases/latest \
-        | grep browser_download_url | grep 'linux-amd64"' | head -1 | cut -d'"' -f4)
-  if [ -n "$url" ] && sudo curl -fsSL -o /usr/local/bin/velociraptor "$url" && sudo chmod +x /usr/local/bin/velociraptor; then
+  rm -rf /tmp/vr && mkdir -p /tmp/vr
+  if gh release download -R Velocidex/velociraptor -p '*linux-amd64' -D /tmp/vr \
+     && sudo install -m 0755 /tmp/vr/velociraptor-*linux-amd64 /usr/local/bin/velociraptor; then
     touch "$STATE/velociraptor.done"; log "OK velociraptor"
   else log "FAILED velociraptor"; fi
 fi
