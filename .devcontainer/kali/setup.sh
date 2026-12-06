@@ -23,6 +23,7 @@ sudo apt-get update || log "apt update failed"
 echo "wireshark-common wireshark-common/install-setuid boolean false" | sudo debconf-set-selections
 
 # 1. Desktop first (small), so you can use it while the big install continues
+inst wallpapers kali-wallpapers-all
 inst desktop xfce4 xfce4-terminal xfce4-whiskermenu-plugin xfce4-goodies dbus-x11 kali-menu kali-themes firefox-esr \
      tigervnc-standalone-server tigervnc-common tigervnc-tools novnc websockify
 
