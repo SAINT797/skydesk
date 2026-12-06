@@ -55,26 +55,35 @@ grep -q 'HOME/bin' "$HOME/.bashrc" || echo 'export PATH="$HOME/bin:$PATH"' >> "$
 inst kali-default kali-linux-default
 
 # 3. Reverse engineering, forensics, blue team, data/DevOps (single installs, missing names are skipped)
-inst re-forensics gdb gdb-multiarch ghidra cutter radare2 volatility3 yara binwalk foremost sleuthkit
+inst re-forensics gdb gdb-multiarch ghidra radare2 yara binwalk foremost sleuthkit
 inst blue suricata fail2ban auditd lynis clamav rkhunter chkrootkit tcpdump tshark
 inst data-devops jupyter-notebook python3-pip pipx python3-pandas python3-numpy python3-matplotlib \
      python3-scipy python3-sklearn jq tmux htop ansible docker.io docker-compose git-lfs nodejs npm
 
 # 4. FLOSS (pip package name: flare-floss) in its own isolated env
-inst build-tools build-essential g++ python3-dev gh
+inst build-tools build-essential g++ python3-dev
 if [ ! -f "$STATE/floss.done" ]; then
   log ">>> floss"; pipx install flare-floss && touch "$STATE/floss.done" || log "FAILED floss"
   pipx ensurepath >/dev/null 2>&1
 fi
 
+# Volatility 3 (the apt package is not reliably available): isolated pipx install, command is `vol`
+if [ ! -f "$STATE/vol3.done" ]; then
+  log ">>> volatility3"; pipx install volatility3 && touch "$STATE/vol3.done" || log "FAILED volatility3"
+fi
+
 # 5. Velociraptor (single binary from GitHub releases)
 if [ ! -f "$STATE/velociraptor.done" ]; then
   log ">>> velociraptor"
-  rm -rf /tmp/vr && mkdir -p /tmp/vr
-  if gh release download -R Velocidex/velociraptor -p '*linux-amd64' -D /tmp/vr \
-     && sudo install -m 0755 /tmp/vr/velociraptor-*linux-amd64 /usr/local/bin/velociraptor; then
-    touch "$STATE/velociraptor.done"; log "OK velociraptor"
-  else log "FAILED velociraptor"; fi
+  # No GitHub API or gh needed: follow the /latest redirect, then read the asset list page.
+  TAG=$(curl -fsSIL -o /dev/null -w '%{url_effective}' https://github.com/Velocidex/velociraptor/releases/latest | sed 's#.*/tag/##')
+  PATHPART=$(curl -fsSL "https://github.com/Velocidex/velociraptor/releases/expanded_assets/$TAG" \
+             | grep -o 'href="[^"]*linux-amd64"' | head -1 | cut -d'"' -f2)
+  if [ -n "$TAG" ] && [ -n "$PATHPART" ] \
+     && sudo curl -fsSL -o /usr/local/bin/velociraptor "https://github.com$PATHPART" \
+     && sudo chmod +x /usr/local/bin/velociraptor; then
+    touch "$STATE/velociraptor.done"; log "OK velociraptor ($TAG)"
+  else log "FAILED velociraptor (tag=$TAG)"; fi
 fi
 
 log "disk after: $(df -h /workspaces 2>/dev/null | tail -1)"

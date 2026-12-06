@@ -18,7 +18,7 @@
 ## What is installed
 - Kali default tool set (`kali-linux-default`, about 13 GB): Nmap, Wireshark, Burp Suite Community, John, Metasploit, Hydra, SQLmap, Aircrack and more.
 - XFCE desktop in the browser (TigerVNC + noVNC).
-- Reverse engineering / forensics: GDB, Ghidra, Cutter, radare2, Volatility 3, YARA, FLOSS, binwalk, Sleuth Kit.
+- Reverse engineering / forensics: GDB, Ghidra, radare2, Volatility 3, YARA, FLOSS, binwalk, Sleuth Kit.
 - Light blue team: Suricata, fail2ban, auditd, Lynis, ClamAV, rkhunter, chkrootkit, tcpdump, tshark, Velociraptor.
 - Data / DevOps: Jupyter, pandas, numpy, matplotlib, scikit-learn, ansible, docker, node, git-lfs.
 
